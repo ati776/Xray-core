@@ -50,7 +50,8 @@ type tcpWorker struct {
 
 	hub internet.Listener
 
-	ctx context.Context
+	ctx    context.Context
+	cancel context.CancelFunc
 }
 
 func getTProxyType(s *internet.MemoryStreamConfig) internet.SocketConfig_TProxyMode {
@@ -60,40 +61,15 @@ func getTProxyType(s *internet.MemoryStreamConfig) internet.SocketConfig_TProxyM
 	return s.SocketSettings.Tproxy
 }
 
-// underlyingLocalAddr returns the local address of the real accepted OS socket,
-// unwrapping any transport/stat/proxy-protocol layers. This matters when
-// AcceptProxyProtocol is enabled: *proxyproto.Conn.LocalAddr() returns the
-// address carried in the PROXY header (typically 0.0.0.0 when the upstream
-// relay listens on a wildcard address), which silently breaks
-// sendThrough:"origin" (it ends up binding 0.0.0.0 -> OS picks the primary IP).
-// The genuine getsockname() value is the IP the peer actually connected to,
-// which is exactly what "origin" needs. When no proxy-protocol layer is present
-// this returns the same value as conn.LocalAddr(), so behaviour is unchanged in
-// the common case.
+// underlyingLocalAddr returns the local address of the accepted socket. With
+// AcceptProxyProtocol, *proxyproto.Conn.LocalAddr() reports the address from the
+// PROXY header (often 0.0.0.0), which breaks sendThrough:"origin".
 func underlyingLocalAddr(conn net.Conn) net.Addr {
-	for i := 0; i < 8 && conn != nil; i++ {
-		switch c := conn.(type) {
-		case *stat.CounterConnection:
-			conn = c.Connection
-		case interface{ Raw() net.Conn }: // *proxyproto.Conn
-			if raw := c.Raw(); raw != nil {
-				return raw.LocalAddr()
-			}
-			return conn.LocalAddr()
-		case interface{ NetConn() net.Conn }: // *tls.Conn
-			if nc := c.NetConn(); nc != nil {
-				conn = nc
-				continue
-			}
-			return conn.LocalAddr()
-		default:
-			return conn.LocalAddr()
-		}
-	}
-	if conn != nil {
+	raw, _, _ := proxy.UnwrapRawConn(conn)
+	if raw == nil {
 		return conn.LocalAddr()
 	}
-	return nil
+	return raw.LocalAddr()
 }
 
 func (w *tcpWorker) callback(conn stat.Connection) {
@@ -173,6 +149,11 @@ func (w *tcpWorker) Proxy() proxy.Inbound {
 }
 
 func (w *tcpWorker) Start() error {
+	if w.ctx == nil {
+		w.ctx = context.Background()
+	}
+	w.ctx, w.cancel = context.WithCancel(w.ctx)
+
 	ctx := context.Background()
 
 	if v, ok := w.proxy.(*hysteria_proxy.Server); ok {
@@ -195,6 +176,9 @@ func (w *tcpWorker) Start() error {
 }
 
 func (w *tcpWorker) Close() error {
+	if w.cancel != nil {
+		w.cancel()
+	}
 	var errs []interface{}
 	if w.hub != nil {
 		if err := common.Close(w.hub); err != nil {
@@ -319,8 +303,8 @@ type udpWorker struct {
 	checker    *task.Periodic
 	activeConn map[connID]*udpConn
 
-	ctx  context.Context
-	cone bool
+	ctx    context.Context
+	cancel context.CancelFunc
 }
 
 func (w *udpWorker) getConnection(id connID) (*udpConn, bool) {
@@ -362,9 +346,6 @@ func (w *udpWorker) callback(b *buf.Buffer, source net.Destination, originalDest
 		src: source,
 	}
 	if originalDest.IsValid() {
-		if !w.cone {
-			id.dest = originalDest
-		}
 		b.UDP = &originalDest
 	}
 	conn, existing := w.getConnection(id)
@@ -457,14 +438,17 @@ func (w *udpWorker) clean() error {
 }
 
 func (w *udpWorker) Start() error {
+	if w.ctx == nil {
+		w.ctx = context.Background()
+	}
+	w.ctx, w.cancel = context.WithCancel(w.ctx)
+
 	w.activeConn = make(map[connID]*udpConn, 16)
 	ctx := context.Background()
 	h, err := udp.ListenUDP(ctx, w.address, w.port, w.stream, udp.HubCapacity(256))
 	if err != nil {
 		return err
 	}
-
-	w.cone = w.ctx.Value("cone").(bool)
 
 	w.checker = &task.Periodic{
 		Interval: time.Minute,
@@ -479,6 +463,10 @@ func (w *udpWorker) Start() error {
 func (w *udpWorker) Close() error {
 	w.Lock()
 	defer w.Unlock()
+
+	if w.cancel != nil {
+		w.cancel()
+	}
 
 	var errs []interface{}
 
@@ -524,7 +512,8 @@ type dsWorker struct {
 
 	hub internet.Listener
 
-	ctx context.Context
+	ctx    context.Context
+	cancel context.CancelFunc
 }
 
 func (w *dsWorker) callback(conn stat.Connection) {
@@ -569,6 +558,11 @@ func (w *dsWorker) Port() net.Port {
 }
 
 func (w *dsWorker) Start() error {
+	if w.ctx == nil {
+		w.ctx = context.Background()
+	}
+	w.ctx, w.cancel = context.WithCancel(w.ctx)
+
 	ctx := context.Background()
 	hub, err := internet.ListenUnix(ctx, w.address, w.stream, func(conn stat.Connection) {
 		go w.callback(conn)
@@ -581,6 +575,9 @@ func (w *dsWorker) Start() error {
 }
 
 func (w *dsWorker) Close() error {
+	if w.cancel != nil {
+		w.cancel()
+	}
 	var errs []interface{}
 	if w.hub != nil {
 		if err := common.Close(w.hub); err != nil {
